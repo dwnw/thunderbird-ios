@@ -1,0 +1,150 @@
+name: iOS Unsigned IPA
+
+# Builds an unsigned Thunderbird.app archive and packages it into a
+# sideloadable (unsigned) .ipa. No certificates, provisioning profiles,
+# or App Store Connect credentials are required.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional marketing version override (e.g. 1.2.3)'
+        required: false
+        default: ''
+        type: string
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  WORKSPACE: Thunderbird.xcworkspace
+  SCHEME: Thunderbird
+  CONFIGURATION: Release
+  XCODE_VERSION: "26.4"
+
+jobs:
+  build-unsigned-ipa:
+    name: Build unsigned IPA
+    runs-on: macos-26
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode ${{ env.XCODE_VERSION }}
+        uses: mobiledevops/xcode-select-version-action@7b50160de7c8bd6a8c4ee2c2e6b5ee0983886c0b # v1.1.0
+        with:
+          xcode-select-version: ${{ env.XCODE_VERSION }}
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Resolve Swift package dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -skipPackagePluginValidation \
+            -skipMacroValidation
+
+      - name: Archive app (unsigned)
+        env:
+          ARCHIVE_PATH: ${{ runner.temp }}/Thunderbird.xcarchive
+          VERSION_INPUT: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          BUILD_SETTINGS=()
+          if [[ -n "${VERSION_INPUT:-}" ]]; then
+            BUILD_SETTINGS+=("MARKETING_VERSION=${VERSION_INPUT}")
+          fi
+
+          xcodebuild archive \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration "$CONFIGURATION" \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE_PATH" \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            "${BUILD_SETTINGS[@]+"${BUILD_SETTINGS[@]}"}"
+
+      - name: Package unsigned IPA
+        env:
+          ARCHIVE_PATH: ${{ runner.temp }}/Thunderbird.xcarchive
+          IPA_PATH: ${{ runner.temp }}/Thunderbird-unsigned.ipa
+        run: |
+          set -euo pipefail
+
+          APP_PATH="$(find "${ARCHIVE_PATH}/Products/Applications" -maxdepth 1 -name '*.app' -print -quit)"
+          if [[ -z "${APP_PATH}" || ! -d "${APP_PATH}" ]]; then
+            echo "::error::No .app bundle found in the archive"
+            exit 1
+          fi
+          APP_NAME="$(basename "${APP_PATH}" .app)"
+          echo "Found app bundle: ${APP_PATH}"
+
+          # An unsigned build must not carry a provisioning profile or an
+          # Apple-issued code signature.
+          SIGNATURE_INFO="$(codesign -dvv "${APP_PATH}" 2>&1 || true)"
+          if printf '%s\n' "${SIGNATURE_INFO}" | grep -q 'Authority=Apple'; then
+            echo "::error::App bundle is signed with an Apple certificate; expected an unsigned build"
+            exit 1
+          fi
+          printf '%s\n' "${SIGNATURE_INFO}" | sed -n '1,5p'
+          if [[ -f "${APP_PATH}/embedded.mobileprovision" ]]; then
+            echo "::error::App bundle contains an embedded provisioning profile"
+            exit 1
+          fi
+
+          PAYLOAD_DIR="${RUNNER_TEMP}/Payload"
+          rm -rf "${PAYLOAD_DIR}" "${IPA_PATH}" "${IPA_PATH}.sha256"
+          mkdir -p "${PAYLOAD_DIR}"
+          ditto "${APP_PATH}" "${PAYLOAD_DIR}/${APP_NAME}.app"
+
+          # .ipa layout: Payload/<AppName>.app
+          ditto -c -k --sequesterRsrc --keepParent "${PAYLOAD_DIR}" "${IPA_PATH}"
+
+          unzip -l "${IPA_PATH}" | grep -q "Payload/${APP_NAME}.app/Info.plist" \
+            || { echo "::error::IPA is missing Payload/${APP_NAME}.app/Info.plist"; exit 1; }
+
+          shasum -a 256 "${IPA_PATH}" | tee "${IPA_PATH}.sha256"
+
+          {
+            echo "### Unsigned iOS build"
+            echo ""
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| App | \`${APP_NAME}.app\` |"
+            echo "| Bundle ID | \`$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP_PATH}/Info.plist")\` |"
+            echo "| Version | \`$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP_PATH}/Info.plist")\` (\`$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${APP_PATH}/Info.plist")\`) |"
+            echo "| IPA | \`${IPA_PATH}\` |"
+            echo "| SHA-256 | \`$(cut -d ' ' -f 1 "${IPA_PATH}.sha256")\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Thunderbird-unsigned-ipa-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}/Thunderbird-unsigned.ipa
+            ${{ runner.temp }}/Thunderbird-unsigned.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30
